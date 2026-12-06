@@ -1,0 +1,583 @@
+================================================================================
+国行 AirPods 在 Redmi（HyperOS 3 / Android 16）上使用 LibrePods
+切换「通透 / 降噪 / 自适应」——完整技术路径与复现教程
+================================================================================
+
+结论先行
+--------------------------------------------------------------------------------
+不需要 root，不需要 Xposed。
+核心不是 App 本身，而是让 MTK 蓝牙栈对这副 AirPods 强制使用 L2CAP Basic Mode。
+具体做法：
+  1) 安装 LibrePods v1.0.4 FOSS 版；
+  2) 借助小米蓝牙扩展（com.xiaomi.bluetooth）自己的 ContentProvider
+     写入耳机型号；
+  3) 触发一次 HFP 重连，让扩展自动把耳机 MAC 写进 MTK 白名单属性；
+  4) 卸载小米蓝牙扩展（白名单是 persist 属性，会保留）；
+  5) 重新打开 LibrePods，AACP 即可连上，电量与三种模式全部可用。
+
+本文记录完整原理、每一步命令、验证方法和踩坑点，可按步骤复现。
+
+懒人版：一键修复工具
+--------------------------------------------------------------------------------
+不想手动敲命令的，可以用配套的 Windows 一键工具（同一目录下的
+AirPods5-LibrePods-一键修复.zip）：
+  解压 -> 双击「一键修复.bat」-> 按提示把 AirPods 拿出盒子戴上。
+它会自动完成「恢复扩展 -> 等云端资源 -> 写型号 -> 等 HFP 连接写白名单
+-> 卸载扩展 -> 装并启动 LibrePods -> 自检」整套流程。
+
+适用范围：只针对本文这副国行 AirPods（MAC 48:35:AB:43:E6:E4，product_id 0E20）
++ 小米/Redmi HyperOS（MTK 蓝牙栈）。换耳机或换机型需改脚本顶部三行，
+不保证可用。下面的手动步骤仍是理解原理和排错的基础。
+
+
+一、环境与设备
+--------------------------------------------------------------------------------
+手机：
+  Redmi 2407FRK8EC（rothko）
+  HyperOS OS3.0.308.0.WNNCNXM
+  Android 16 / API 36
+耳机：
+  国行 AirPods
+  蓝牙 MAC：48:35:AB:43:E6:E4
+  耳机上报型号 ID：0E20
+电脑：
+  Windows
+  Android platform-tools（adb 1.0.41）
+权限：
+  USB 调试 +「USB 调试（安全设置）」已开启
+  adb devices 能正常授权
+不 root：
+  adb root 返回 "adbd cannot run as root in production builds"
+
+
+二、为什么“能听歌”但 App 连不上
+--------------------------------------------------------------------------------
+AirPods 的私有控制协议 AACP 走 L2CAP，PSM = 4097（0x1001），
+服务 UUID = 74ec2172-0bad-4d01-8f77-997b2be0722a。
+
+MTK 蓝牙栈在建立 L2CAP 通道时会做 FCR（Flow Control and Retransmission）
+模式协商。默认会请求 enhanced retransmission / streaming 模式，
+但 AirPods 只支持 Basic Mode，于是失败：
+
+  l2c_fcr_chk_chan_modes: L2CAP - Peer does not support our desired channel types
+
+MTK 在蓝牙栈里加了一个白名单：只有 MAC 在白名单里，才强制 Basic Mode：
+
+  btsock_l2cap_listen_or_connect:
+      fcr_basic is_dev_in_white_list = false / true
+
+白名单属性：
+  persist.bluetooth.l2cap.connect.fcr.basic.mode.whitelist
+  格式：小写 MAC + ";"，多项拼接
+  例：48:35:ab:43:e6:e4;
+
+问题在于：
+  - 该属性的 SELinux 上下文是 u:object_r:bluetooth_prop:s0；
+  - adb shell setprop 会被 SELinux 拒绝；
+  - shell 连 getprop 读取都会被拒绝（avc denied read bluetooth_prop）；
+  - 没有 root，无法直接改。
+
+那谁来写这个属性？
+小米蓝牙扩展 com.xiaomi.bluetooth 里有 AirPods 快连逻辑：
+  - 扫描 AirPods BLE 广播、解析型号；
+  - 在 HFP 连接后判断是否支持 "ConnectL2cap"；
+  - 支持则先 addToWhitelist，再创建 L2CAP socket。
+也就是说，扩展本来就会写白名单——但它必须先“认识”这副耳机。
+
+实测日志里最初是：
+  isFeatureSupport deviceModel is null
+  onDeviceConnected not target devices
+
+原因：扩展的型号存储是空的，它不知道 48:35:AB:43:E6:E4 是什么型号，
+所以根本不会走到 addToWhitelist。
+
+结论：
+  只要把型号写进扩展的存储，再触发一次 HFP 重连，
+  扩展就会自己把 MAC 写进白名单。写完后卸载扩展，属性仍在。
+
+
+三、版本选择：为什么用 v1.0.4，而不是 v2.0.0-alpha.4
+--------------------------------------------------------------------------------
+v2.0.0-alpha.4：
+  在 HyperOS 上 socket.connect() 阻塞主线程，导致 ANR，被系统杀掉。
+  不适用。
+
+v1.0.4（FOSS release）：
+  AACP 连接放在后台线程；
+  可以跳过兼容性检查；
+  实测在 HyperOS 3 / Android 16 上可用。
+
+项目仓库：
+  https://github.com/librepods-org/librepods
+
+v1.0.4 Release 页面：
+  https://github.com/librepods-org/librepods/releases/tag/v1.0.4
+
+精确到 APK 的下载地址（推荐使用这个）：
+  https://github.com/librepods-org/librepods/releases/download/v1.0.4/LibrePods-FOSS-v1.0.4-100040301-release.apk
+
+官方资源信息：
+  文件名：LibrePods-FOSS-v1.0.4-100040301-release.apk
+  大小：13,608,565 字节
+  SHA-256：813e2e532b45cb6184a87908b9036e0984661f834a396cf7619d443f9b74db54
+
+说明：
+  本地保存的文件名可能是 LibrePods-v1.0.4-release.apk，
+  大小与官方 release 资源一致，是同一个构建。
+  如果 GitHub 直链下载超时，可用代理/镜像，或直接使用本地已下载的 APK。
+
+参考的已知 workaround（Poco X7 Pro / HyperOS 3.1，禁用小米蓝牙扩展）：
+  https://github.com/d4rken-org/capod/issues/538
+
+
+四、复现步骤
+--------------------------------------------------------------------------------
+以下命令默认 adb 已在 PATH 中。
+如果使用 platform-tools 解压目录，请把 adb 换成完整路径，例如：
+  C:\Users\Administrator\AppData\Local\Temp\opencode\platform-tools\adb.exe
+
+说明：文中 timeout /t N 是 cmd 写法；如果你在 PowerShell 里执行，
+请替换为 Start-Sleep -Seconds N。
+
+先确认设备：
+  adb devices -l
+  adb shell getprop ro.product.model
+  adb shell getprop ro.mi.os.version.incremental
+
+
+第 1 步：安装 LibrePods v1.0.4
+--------------------------------------------------------------------------------
+  adb install -r LibrePods-FOSS-v1.0.4-100040301-release.apk
+
+包名：
+  me.kavishdevar.librepods
+
+
+第 2 步：授予必要权限
+--------------------------------------------------------------------------------
+  adb shell pm grant me.kavishdevar.librepods android.permission.BLUETOOTH_SCAN
+  adb shell pm grant me.kavishdevar.librepods android.permission.BLUETOOTH_CONNECT
+  adb shell pm grant me.kavishdevar.librepods android.permission.POST_NOTIFICATIONS
+  adb shell pm grant me.kavishdevar.librepods android.permission.ACCESS_FINE_LOCATION
+  adb shell pm grant me.kavishdevar.librepods android.permission.READ_PHONE_STATE
+
+如果某条报 “not a changeable permission type”，忽略即可。
+
+
+第 3 步：首次打开 App，完成引导
+--------------------------------------------------------------------------------
+  adb shell monkey -p me.kavishdevar.librepods \
+      -c android.intent.category.LAUNCHER 1
+
+在手机上：
+  - 同意隐私政策；
+  - 按提示授予权限；
+  - 在兼容性检查页选择「跳过兼容性检查」；
+  - 进入主界面。
+
+此时如果直接连接，通常会看到 Not connected 或连接失败，
+这是正常的，因为白名单还没写。
+
+
+第 4 步：装回小米蓝牙扩展（如果之前已禁用）
+--------------------------------------------------------------------------------
+本步骤需要一个“已安装且能运行”的 com.xiaomi.bluetooth。
+如果之前执行过卸载，先装回：
+
+  adb shell pm install-existing --user 0 com.xiaomi.bluetooth
+
+确认它在运行：
+
+  adb shell pidof com.xiaomi.bluetooth
+  adb shell dumpsys package com.xiaomi.bluetooth | findstr sharedUser
+
+它的 sharedUser 是 android.uid.bluetooth/1002，
+所以不能 run-as，也不能用普通应用的方式读写它的数据。
+
+
+第 5 步：通过扩展自己的 ContentProvider 写入耳机型号
+--------------------------------------------------------------------------------
+扩展里有一个 ContentProvider：
+
+  authority：com.android.bluetooth.ble.app.headsetdata.provider
+  类：com.android.bluetooth.ble.app.headsetdata.miuibluetoothprovider
+      .MiuiBluetoothContentProvider
+  方法：onAirPodsProductId
+  参数：
+    --arg  耳机 MAC（大写，带冒号）
+    --extra product_id:s:<型号 ID>
+
+命令：
+
+  adb shell content call \
+      --uri content://com.android.bluetooth.ble.app.headsetdata.provider \
+      --method onAirPodsProductId \
+      --arg "48:35:AB:43:E6:E4" \
+      --extra product_id:s:0E20
+
+说明：
+  - shell 调用能通过扩展的 caller 检查（日志会显示 caller = com.android.shell）；
+  - 扩展会读取 /data/user_de/0/com.xiaomi.bluetooth/files/
+    fc_resources/00000101/fc_support_airpods.json，
+    确认 0E20 在支持列表里；
+  - 然后把型号写进 SharedPreferences：
+      文件名：AirpodsModel
+      key：  48:35:AB:43:E6:E4-type
+      value：0E20
+
+验证日志：
+
+  adb logcat -d | findstr /i "MiuiBluetoothContentProvider MiuiSharedPreferencesUtils"
+
+应能看到类似：
+
+  MiuiBluetoothContentProvider: Calling method onAirPodsProductId, caller = com.android.shell
+  MiuiBluetoothContentProvider: Support AirPods: obj = {...}
+  MiuiSharedPreferencesUtils: putString 48:35:AB:43:E6:E4-type... data:0E20
+
+注意：
+  MAC 必须和系统里 BluetoothDevice.getAddress() 返回的格式一致（大写、冒号分隔）。
+  写成小写或格式不一致，后面读取时会对不上。
+
+
+第 6 步：触发 HFP 重连，让扩展写白名单
+--------------------------------------------------------------------------------
+扩展的触发链是：
+
+  HFP CONNECTION_STATE_CHANGED（state = 2，已连接）
+    -> AirCoreManager.j(Intent)
+    -> 延迟 2000ms 发送 Message what = 1
+    -> AirCoreManager.i(BluetoothDevice)  // onDeviceConnected
+    -> n1.a.j(context, device, "ConnectL2cap")  // isFeatureSupport
+    -> AirCoreManager.q(device)
+    -> Message what = 1, arg1 = 0x1001 (PSM 4097)
+    -> DevicesTransportHandler.handleConnectL2capMsg(device, 4097)
+    -> Utils.addToWhitelist(device, prop)
+    -> 写 persist.bluetooth.l2cap.connect.fcr.basic.mode.whitelist
+    -> createL2capSocket(...)
+
+所以只需要让耳机重新走一次 HFP 连接。
+
+注意：必须先把 AirPods 从充电盒拿出来戴上，让手机真正连上它。
+只打开盒盖不够——耳机在盒子里时 HFP 不会连接，白名单就永远不会写。
+确认方法：手机蓝牙设置里 AirPods 显示“已连接”，或日志里出现
+  HeadsetService: getConnectedDevices(): con dev=[XX:XX:XX:XX:E6:E4]
+
+然后触发一次重连：
+
+  adb logcat -c
+  adb shell cmd bluetooth_manager disable
+  timeout /t 5
+  adb shell cmd bluetooth_manager enable
+
+等 20~30 秒，让 AirPods 自动回连（耳机已在盒外/戴上）。
+
+验证日志：
+
+  adb logcat -d | findstr /i "AirCoreManager handleHfpConnectionChanged isFeatureSupport onDeviceConnected addToWhitelist createL2capSocket fcr_basic"
+
+成功时应看到：
+
+  AirCoreManager: handleHfpConnectionChanged
+  AirCoreManager: msg.what: 1
+  AirCoreManager: sendConnectMsg 48:35:AB:43:E6:E4...
+  DevicesTransportHandler: handleConnectL2capMsg 48:35:AB:43:E6:E4, 4097...
+  DevicesTransportHandler: Utils.addToWhitelist
+  addToWhitelist: persist.bluetooth.l2cap.connect.fcr.basic.mode.whitelist
+  addToWhitelist: 48:35:ab:43:e6:e4;
+  bluetooth: btsock_l2cap_listen_or_connect: fcr_basic is_dev_in_white_list =true
+  Connector: createL2capSocket success
+
+关键判断：
+  只要出现 fcr_basic is_dev_in_white_list =true，
+  就说明白名单属性已经写成功。
+
+为什么不用 getprop 验证：
+  该属性属于 bluetooth_prop，shell 读取会被 SELinux 拒绝，
+  adb shell getprop 返回空是正常现象，不代表没写进去。
+  以蓝牙栈日志为准。
+
+
+第 7 步：卸载扩展，释放 AACP socket
+--------------------------------------------------------------------------------
+扩展写白名单后会自己创建并占住一个 L2CAP socket。
+如果此时直接开 LibrePods，可能因为耳机只接受一个 AACP 连接而失败。
+所以先卸载扩展：
+
+  adb shell pm uninstall --user 0 com.xiaomi.bluetooth
+
+说明：
+  - 这是“对 user 0 卸载”，不是删除系统分区，可用 pm install-existing 恢复；
+  - 卸载后扩展进程结束，它占用的 L2CAP socket 释放；
+  - persist 白名单属性不受影响，会保留。
+
+然后重启 LibrePods：
+
+  adb shell am force-stop me.kavishdevar.librepods
+  adb shell monkey -p me.kavishdevar.librepods \
+      -c android.intent.category.LAUNCHER 1
+
+如果 App 启动后没有自动连接，可以再触发一次耳机重连：
+
+  adb shell cmd bluetooth_manager disable
+  timeout /t 4
+  adb shell cmd bluetooth_manager enable
+
+注意：
+  这次重连时扩展已经卸载，不会有人删除白名单，属性仍然有效。
+
+
+第 8 步：验证连接与模式切换
+--------------------------------------------------------------------------------
+查看 LibrePods 日志：
+
+  adb shell pidof me.kavishdevar.librepods
+  adb logcat -d --pid=<pid> | findstr /i "AACPManager LogCollector AirPods connected fcr_basic"
+
+成功时能看到：
+
+  AirPodsService: AirPods connected
+  AACPManager: Control command received: 0d - 03
+  AACPManager: Parsing Connected Devices Response
+  AACPManager: Parsing Proximity Keys Response
+  AACPManager: Sending packet: 04 00 04 00 09 00 0D 02 ...
+
+界面上应显示：
+  - 左耳 / 右耳 / 充电盒电量；
+  - 聆听模式：关闭 / 通透模式 / 自适应 / 降噪。
+
+点击不同模式，AACP 包会变化：
+  关闭：      0D 01
+  降噪：      0D 02
+  通透模式：  0D 03
+  自适应：    0D 04
+
+日志示例：
+  Sending packet: 04 00 04 00 09 00 0D 02 00 00 00   // 降噪
+  Sending packet: 04 00 04 00 09 00 0D 03 00 00 00   // 通透
+  Sending packet: 04 00 04 00 09 00 0D 04 00 00 00   // 自适应
+  Control command received: 0d - 02 / 03 / 04          // 耳机回包确认
+
+
+第 9 步：把 LibrePods 加入电池优化白名单（可选但推荐）
+--------------------------------------------------------------------------------
+  adb shell dumpsys deviceidle whitelist +me.kavishdevar.librepods
+
+避免后台被 MIUI/HyperOS 省电策略杀掉。
+
+
+五、日常使用
+--------------------------------------------------------------------------------
+1) 耳机在附近，等手机自动连上 AirPods；
+2) 打开 LibrePods；
+3) 首页「聆听模式」点：关闭 / 通透模式 / 自适应 / 降噪；
+4) 电量、模式会实时同步。
+
+注意：
+  LibrePods 不会开机自启。
+  重启手机后，需要手动打开一次 App，它会自动连上。
+  AirPods 本身会自动回连手机。
+
+
+六、重要注意事项
+--------------------------------------------------------------------------------
+1) 不要重新启用 com.xiaomi.bluetooth
+   扩展在耳机断开时会调用 removeFromWhitelist，
+   把 MAC 从 persist 属性里删掉，导致 AACP 再次失败。
+   如果确实需要恢复小米扩展，请按第八节重做白名单步骤。
+
+2) 不要清除 persist.bluetooth.l2cap.connect.fcr.basic.mode.whitelist
+   清掉后需要重新走第 5~7 步。
+
+3) 不要随便改耳机 MAC 的格式
+   白名单和型号存储都用大写 MAC；写成小写会对不上。
+
+4) 禁用小米扩展的副作用
+   小米自家耳机的弹窗、快连等增强功能会消失；
+   核心蓝牙（A2DP/HFP）不受影响。
+
+5) 该方案不涉及 root
+   所有操作都是 adb + 系统现有组件，属于可逆操作。
+
+
+七、故障排查
+--------------------------------------------------------------------------------
+现象：日志仍是 fcr_basic is_dev_in_white_list =false
+原因：白名单没写进去。
+处理：
+  - 确认扩展已安装并在运行；
+  - 重做第 5 步（写型号）；
+  - 重做第 6 步（HFP 重连）；
+  - 确认日志出现 addToWhitelist: 48:35:ab:43:e6:e4;。
+
+现象：isFeatureSupport deviceModel is null
+原因：型号存储为空，或 key 对不上。
+处理：
+  - 确认 content call 的 MAC 是大写、带冒号；
+  - 看日志 putString 的 key 是否为 48:35:AB:43:E6:E4-type；
+  - 确认 product_id 是 0E20（在扩展支持列表里）。
+
+现象：扩展没有任何 handleHfpConnectionChanged 日志
+原因：HFP 没有连接。最常见的是耳机还在充电盒里。
+处理：
+  - 把 AirPods 从充电盒拿出来戴上，确认手机已连上它；
+  - 只开盒盖不算，耳机在盒子里时 HFP 不会连；
+  - 再用 cmd bluetooth_manager disable/enable 重启蓝牙；
+  - 或在手机蓝牙设置里手动断开/重连耳机。
+
+现象：LibrePods 显示 Not connected，但日志有 AirPods connected
+原因：扩展还占着 AACP socket，或 App 没重试。
+处理：
+  - 确认 com.xiaomi.bluetooth 已卸载；
+  - force-stop 后重新打开 LibrePods；
+  - 再触发一次耳机重连。
+
+现象：adb shell getprop 读白名单为空
+原因：SELinux 限制，正常。
+处理：以蓝牙栈日志 fcr_basic is_dev_in_white_list =true 为准。
+
+现象：v2.0.0-alpha.4 打开就 ANR
+原因：该版本 socket.connect() 阻塞主线程。
+处理：改用 v1.0.4。
+
+
+八、恢复小米蓝牙扩展 / 白名单丢失后的重建
+--------------------------------------------------------------------------------
+如果需要恢复小米扩展，或者白名单被清掉，按下面顺序执行：
+
+  :: 1. 装回扩展
+  adb shell pm install-existing --user 0 com.xiaomi.bluetooth
+
+  :: 2. 重新写入耳机型号
+  adb shell content call ^
+      --uri content://com.android.bluetooth.ble.app.headsetdata.provider ^
+      --method onAirPodsProductId ^
+      --arg "48:35:AB:43:E6:E4" ^
+      --extra product_id:s:0E20
+
+  :: 3. 触发 HFP 重连，让扩展写白名单
+  adb shell cmd bluetooth_manager disable
+  timeout /t 5
+  adb shell cmd bluetooth_manager enable
+
+  :: 4. 等 20~30 秒，确认日志
+  adb logcat -d | findstr /i "addToWhitelist fcr_basic"
+
+  :: 5. 再次卸载扩展
+  adb shell pm uninstall --user 0 com.xiaomi.bluetooth
+
+  :: 6. 重启 LibrePods
+  adb shell am force-stop me.kavishdevar.librepods
+  adb shell monkey -p me.kavishdevar.librepods ^
+      -c android.intent.category.LAUNCHER 1
+
+如果只是白名单丢了、扩展还在：
+  直接从第 3 步开始即可（型号存储还在）。
+
+
+九、技术路径总结（给想深挖的人）
+--------------------------------------------------------------------------------
+写入型号：
+  MiuiBluetoothContentProvider.call("onAirPodsProductId", mac, bundle)
+    -> a(product_id) 读取 fc_support_airpods.json 校验
+    -> G0.c.n(context, null, "AirpodsModel", mac + "-type", product_id)
+    -> SharedPreferences "AirpodsModel" 写入 key "<MAC>-type"
+
+读取型号：
+  n1.a.g(context, "type", device)
+    -> n1.a.h(context, "type", address)
+    -> n1.a.e("type", address) = address + "-type"
+    -> n1.a.f(context, key)
+    -> SharedPreferences "AirpodsModel".getString("<MAC>-type", "")
+
+能力判断：
+  n1.a.j(context, device, "ConnectL2cap")
+    -> n1.a.isFeatureSupport(...)
+    -> 读型号；空则返回 false
+    -> 读云端状态；或按型号列表判断
+    -> 0E20 在 Pro 型号列表里，返回 true
+
+连接链：
+  HFP state=2
+    -> Ll1.b.j(Intent)
+    -> sendMessageDelayed(what=1, 2000ms)
+    -> Ll1.b.i(device)
+    -> Ll1.b.q(device)
+    -> Message what=1, arg1=0x1001
+    -> Ll1.e.handleMessage
+    -> Ll1.e.b(device, 4097)  // handleConnectL2capMsg
+    -> s1.b.a(device, prop)   // addToWhitelist
+    -> l1.i.e(context, device, 4097, callback) // createL2capSocket
+
+白名单：
+  persist.bluetooth.l2cap.connect.fcr.basic.mode.whitelist
+  SELinux：u:object_r:bluetooth_prop:s0
+  格式：小写 MAC + ";"，多项拼接，上限约 90 字符
+
+
+十、命令速查
+--------------------------------------------------------------------------------
+安装：
+  adb install -r LibrePods-FOSS-v1.0.4-100040301-release.apk
+
+授权：
+  adb shell pm grant me.kavishdevar.librepods android.permission.BLUETOOTH_SCAN
+  adb shell pm grant me.kavishdevar.librepods android.permission.BLUETOOTH_CONNECT
+  adb shell pm grant me.kavishdevar.librepods android.permission.POST_NOTIFICATIONS
+  adb shell pm grant me.kavishdevar.librepods android.permission.ACCESS_FINE_LOCATION
+  adb shell pm grant me.kavishdevar.librepods android.permission.READ_PHONE_STATE
+
+装回扩展：
+  adb shell pm install-existing --user 0 com.xiaomi.bluetooth
+
+写型号：
+  adb shell content call --uri content://com.android.bluetooth.ble.app.headsetdata.provider --method onAirPodsProductId --arg "48:35:AB:43:E6:E4" --extra product_id:s:0E20
+
+蓝牙重启：
+  adb shell cmd bluetooth_manager disable
+  adb shell cmd bluetooth_manager enable
+
+卸载扩展：
+  adb shell pm uninstall --user 0 com.xiaomi.bluetooth
+
+启动 App：
+  adb shell am force-stop me.kavishdevar.librepods
+  adb shell monkey -p me.kavishdevar.librepods -c android.intent.category.LAUNCHER 1
+
+电池白名单：
+  adb shell dumpsys deviceidle whitelist +me.kavishdevar.librepods
+
+关键日志过滤：
+  adb logcat -d | findstr /i "AirCoreManager handleHfpConnectionChanged isFeatureSupport onDeviceConnected addToWhitelist createL2capSocket fcr_basic"
+  adb logcat -d | findstr /i "AACPManager LogCollector AirPods connected"
+  adb logcat -d | findstr /i "MiuiBluetoothContentProvider MiuiSharedPreferencesUtils"
+
+
+十一、参考链接
+--------------------------------------------------------------------------------
+LibrePods 仓库：
+  https://github.com/librepods-org/librepods
+
+v1.0.4 Release：
+  https://github.com/librepods-org/librepods/releases/tag/v1.0.4
+
+精确 APK：
+  https://github.com/librepods-org/librepods/releases/download/v1.0.4/LibrePods-FOSS-v1.0.4-100040301-release.apk
+
+CAPod issue #538（禁用小米蓝牙扩展的已知 workaround）：
+  https://github.com/d4rken-org/capod/issues/538
+
+
+十二、附带的成功截图（本文件夹内）
+--------------------------------------------------------------------------------
+  lp3.png       主界面：左右耳/充电盒电量 + 四种聆听模式
+  lp_anc.png    切换到「降噪」后的界面
+  lp_ad.png     切换到「自适应」后的界面
+  lp_final.png  重启手机后重新连接成功的设置页
+
+其余调试过程截图已删除，避免文件夹混乱。
+
+
+================================================================================
+完
+================================================================================
