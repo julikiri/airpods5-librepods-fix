@@ -59,7 +59,7 @@ $PRODUCT_ID = '0E20'
 
 ## 下载
 
-到 [Releases](../../releases/latest) 下载 `AirPods5-LibrePods-一键修复.zip`（约 13 MB，已内置 adb 和 LibrePods APK）。
+到 [Releases](../../releases/latest) 下载 `AirPods5-LibrePods-OneClickFix.zip`（约 13 MB，已内置 adb 和 LibrePods APK）。
 
 解压后结构：
 
