@@ -3,7 +3,7 @@
 让**国行 AirPods** 在 Redmi / 小米 HyperOS 上，用 [LibrePods](https://github.com/librepods-org/librepods) 正常切换
 **通透 / 降噪 / 自适应**，并显示左耳、右耳、充电盒电量。
 
-不需要 root，不需要 Xposed。Windows 上双击一次，全程自动。
+不需要 root，不需要 Xposed。Windows 上双击一次，全程自动。仅限天玑处理器！！
 
 ![模式切换](images/lp_anc.png)
 
